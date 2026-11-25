@@ -400,6 +400,10 @@ export function validatePluginOptions(options: PluginOptions & { modelName: stri
     throw new Error('[mongoose-log-history] "saveWholeDoc" must be a boolean.');
   }
 
+  if (options.trackBulkWrite !== undefined && typeof options.trackBulkWrite !== 'boolean') {
+    throw new Error('[mongoose-log-history] "trackBulkWrite" must be a boolean.');
+  }
+
   if (options.modelKeyId !== undefined && typeof options.modelKeyId !== 'string') {
     throw new Error('[mongoose-log-history] "modelKeyId" must be a string.');
   }

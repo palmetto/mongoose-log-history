@@ -198,6 +198,7 @@ const Order = mongoose.model<IOrder>('Order', orderSchema);
 | `compressDocs`     | boolean         | `false`      | Compress `original_doc` and `updated_doc` using gzip.                                                                                                  |
 | `logHistorySaver`  | class           |              | Provide your own implementation to save log histories.                                                                                                 |
 | `maskedFields`     | object          |              | Masks keyed by full dotted field path (see [Masking Sensitive Fields](#masking-sensitive-fields)).                                                     |
+| `trackBulkWrite`   | boolean         | `false`      | Log changes made through `Model.bulkWrite()`. See [bulkWrite Option](#bulkwrite-option).                                                               |
 
 ---
 
@@ -451,6 +452,32 @@ This plugin automatically tracks changes for the following Mongoose operations:
 - `deleteOne`, `deleteMany` (single/bulk delete)
 - `findOneAndDelete`, `findByIdAndDelete` (single delete)
 - `remove`, `delete` (document instance remove/delete)
+- `bulkWrite` (opt-in with `trackBulkWrite: true`)
+
+### bulkWrite Option
+
+```js
+trackBulkWrite: true;
+```
+
+When enabled, every operation in a `Model.bulkWrite()` call is logged like its standalone equivalent:
+
+| bulkWrite operation        | Logged as                                                                 |
+| -------------------------- | ------------------------------------------------------------------------- |
+| `insertOne`                | `create`                                                                  |
+| `updateOne` / `replaceOne` | `update` (or `delete` for a soft delete); `create` when an upsert inserts |
+| `updateMany`               | `update` for each matched document                                        |
+| `deleteOne`                | `delete` for the one document removed                                     |
+| `deleteMany`               | `delete` for each matched document                                        |
+
+Notes:
+
+- When a document is touched by more than one operation in the same `bulkWrite`, each log entry is diffed against the document's state after the previous operation. This assumes operations run in order, which is the default (`ordered: true`).
+- For an upsert whose filter does not include `_id`, the plugin generates the `_id` up front (via `$setOnInsert`, or on the replacement document) so the `create` entry references the stored document.
+- Like the other hooks, logging happens before the write. If the `bulkWrite` fails, entries may exist for operations that were not applied.
+- Update pipelines (an array passed as `update`) are not logged; a warning is written instead.
+- `updateMany` / `deleteMany` filters only match documents already in the database, not documents inserted earlier in the same `bulkWrite`.
+- Each `updateOne`, `replaceOne`, and `deleteOne` adds a read before the write; `updateMany` and `deleteMany` add one read each. The total number of entries is capped by `maxBatchLog`.
 
 ---
 

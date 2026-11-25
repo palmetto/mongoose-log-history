@@ -200,6 +200,7 @@ export class ChangeLogPlugin implements LogHistoryPlugin {
   public readonly compressDocs: boolean;
   public readonly maskedFields?: MaskedFields;
   public readonly logHistorySaver: LogHistorySaver;
+  public readonly trackBulkWrite: boolean;
   private readonly allowAccessToLogHistory: boolean;
 
   constructor(options: PluginOptions & { modelName: string }) {
@@ -231,6 +232,7 @@ export class ChangeLogPlugin implements LogHistoryPlugin {
     this.maskedFields = mergeMaskedFields(this.trackedFields, options.maskedFields);
     this.logHistorySaver = options.logHistorySaver ?? saveLogHistories;
     this.allowAccessToLogHistory = !options.logHistorySaver;
+    this.trackBulkWrite = options.trackBulkWrite === true;
   }
 
   /**
@@ -1108,7 +1110,274 @@ export class ChangeLogPlugin implements LogHistoryPlugin {
       }
     };
   }
+
+  /**
+   * Return the model id from a filter when it matches on the model key by equality
+   * (e.g. `{ _id: id }`), or undefined for operator matches such as `{ _id: { $in: [...] } }`.
+   *
+   * @param filter - The query filter.
+   * @returns The model id the filter matches on, if any.
+   */
+  private getEqualityId(filter: unknown): ModelId | undefined {
+    if (!isRecord(filter)) {
+      return undefined;
+    }
+
+    const value = filter[this.modelKeyId] ?? getValueByPath(filter, this.modelKeyId);
+
+    if (value === undefined || value === null) {
+      return undefined;
+    }
+
+    if (value instanceof Types.ObjectId || typeof value === 'string' || typeof value === 'number') {
+      return value;
+    }
+
+    return undefined;
+  }
+
+  /**
+   * Create the pre-bulkWrite hook for handling `Model.bulkWrite()` operations.
+   * Each operation is logged individually (insertOne → create, updateOne/updateMany/replaceOne → update
+   * or soft delete, deleteOne/deleteMany → delete). Documents touched by earlier operations in the same
+   * bulkWrite are tracked in memory, so later operations on the same document diff against its
+   * post-operation state rather than the stored state.
+   *
+   * Only registered when the `trackBulkWrite` option is true.
+   *
+   * @returns The pre-bulkWrite hook function.
+   */
+  createPreBulkWriteHook() {
+    const self = this;
+
+    return async function preBulkWriteHook(
+      this: Model<mongoose.AnyObject>,
+      bulkOps: Array<mongoose.AnyBulkWriteOperation>,
+      options?: mongoose.MongooseBulkWriteOptions & { context?: Record<string, unknown> }
+    ) {
+      try {
+        const model = this;
+        const ops = bulkOps as unknown as Array<Record<string, unknown>>;
+        const context = options?.context ?? {};
+        const entries: BatchLogEntryParams[] = [];
+
+        // Latest state of documents touched earlier in this bulkWrite, keyed by model id. `null` = deleted.
+        const touched = new Map<string, Record<string, unknown> | null>();
+
+        const idOf = (doc: Record<string, unknown>) => getValueByPath(doc, self.modelKeyId) as ModelId | undefined;
+
+        const applyTouched = (doc: Record<string, unknown>): Record<string, unknown> | null => {
+          const id = idOf(doc);
+          return id !== undefined && touched.has(String(id)) ? (touched.get(String(id)) ?? null) : doc;
+        };
+
+        const findOne = async (filter: unknown, trackedOnly: boolean) => {
+          const filterId = self.getEqualityId(filter);
+          const isIdOnlyFilter = filterId !== undefined && isRecord(filter) && Object.keys(filter).length === 1;
+
+          if (isIdOnlyFilter && touched.has(String(filterId))) {
+            return touched.get(String(filterId)) ?? null;
+          }
+
+          const query = model.findOne(filter as QueryFilter<unknown>);
+          const doc = (await (trackedOnly ? query.select(self.selectTrackedFields) : query).lean()) as Record<
+            string,
+            unknown
+          > | null;
+
+          return doc ? applyTouched(doc) : null;
+        };
+
+        const findMany = async (filter: unknown, trackedOnly: boolean) => {
+          const query = model.find(filter as QueryFilter<unknown>);
+          const docs = (await (trackedOnly ? query.select(self.selectTrackedFields) : query).lean()) as Record<
+            string,
+            unknown
+          >[];
+
+          return docs.map(applyTouched).filter((doc): doc is Record<string, unknown> => doc !== null);
+        };
+
+        const logUpdate = (
+          originalDoc: Record<string, unknown>,
+          updatedData: Record<string, unknown>,
+          filter: unknown
+        ) => {
+          let changeType: ChangeType = 'update';
+
+          if (self.softDelete && !self.softDelete(originalDoc) && self.softDelete(updatedData)) {
+            changeType = 'delete';
+          }
+
+          const modelId = idOf(updatedData) ?? self.getEqualityId(filter);
+
+          entries.push({
+            modelId: modelId!,
+            originalData: originalDoc,
+            updatedData,
+            changeType,
+            user: self.extractUser({ doc: updatedData, context, userField: self.userField }),
+          });
+
+          if (modelId !== undefined) {
+            touched.set(String(modelId), updatedData);
+          }
+        };
+
+        const logCreate = (createdDoc: Record<string, unknown>, modelId: ModelId) => {
+          entries.push({
+            modelId,
+            updatedData: createdDoc,
+            changeType: 'create',
+            user: self.extractUser({ doc: createdDoc, context, userField: self.userField }),
+          });
+
+          touched.set(String(modelId), createdDoc);
+        };
+
+        const logDelete = (originalDoc: Record<string, unknown>) => {
+          const modelId = idOf(originalDoc);
+
+          entries.push({
+            modelId: modelId!,
+            originalData: originalDoc,
+            changeType: 'delete',
+            user: self.extractUser({ doc: originalDoc, context, userField: self.userField }),
+          });
+
+          if (modelId !== undefined) {
+            touched.set(String(modelId), null);
+          }
+        };
+
+        const handleUpdateOne = async (
+          op: Record<string, unknown>,
+          updateKey: 'update' | 'replacement',
+          isReplace: boolean
+        ) => {
+          const filter = op.filter;
+          const update = op[updateKey];
+
+          if (!isRecord(update)) {
+            self.logger.warn(
+              `[ChangeLogPlugin:bulkWrite] Skipped logging for an update pipeline or invalid update in model: ${self.modelName}`
+            );
+            return;
+          }
+
+          const originalDoc = await findOne(filter, true);
+
+          if (originalDoc) {
+            const updatedData = isReplace
+              ? { ...update, [self.modelKeyId]: idOf(originalDoc) }
+              : { ...originalDoc, ...self.extractUpdateFields(update, originalDoc) };
+
+            logUpdate(originalDoc, updatedData, filter);
+            return;
+          }
+
+          if (op.upsert !== true) {
+            return;
+          }
+
+          // Upsert that will insert. Make sure the new document's id is known before the write.
+          const createdDoc = isReplace ? { ...update } : self.extractUpdateFields(update, null);
+          let modelId = idOf(createdDoc) ?? self.getEqualityId(filter);
+
+          if (modelId === undefined && self.modelKeyId === '_id') {
+            modelId = new Types.ObjectId();
+
+            if (isReplace) {
+              update._id = modelId;
+            } else {
+              update.$setOnInsert = { ...(isRecord(update.$setOnInsert) ? update.$setOnInsert : {}), _id: modelId };
+            }
+          }
+
+          if (modelId === undefined) {
+            self.logger.warn(
+              `[ChangeLogPlugin:bulkWrite] Skipped logging for an upsert without a "${self.modelKeyId}" in model: ${self.modelName}`
+            );
+            return;
+          }
+
+          if (self.modelKeyId === '_id') {
+            createdDoc._id = modelId;
+          }
+
+          logCreate(createdDoc, modelId);
+        };
+
+        for (const op of ops) {
+          if (isRecord(op.insertOne)) {
+            const document = op.insertOne.document as Record<string, unknown> & {
+              toObject?: () => Record<string, unknown>;
+            };
+
+            if (!isRecord(document)) {
+              continue;
+            }
+
+            if (self.modelKeyId === '_id' && (document._id === undefined || document._id === null)) {
+              document._id = new Types.ObjectId();
+            }
+
+            const createdDoc = typeof document.toObject === 'function' ? document.toObject() : { ...document };
+            const modelId = idOf(createdDoc);
+
+            if (modelId !== undefined) {
+              logCreate(createdDoc, modelId);
+            }
+          } else if (isRecord(op.updateOne)) {
+            await handleUpdateOne(op.updateOne, 'update', false);
+          } else if (isRecord(op.replaceOne)) {
+            await handleUpdateOne(op.replaceOne, 'replacement', true);
+          } else if (isRecord(op.updateMany)) {
+            const { filter, update } = op.updateMany;
+
+            if (!isRecord(update)) {
+              self.logger.warn(
+                `[ChangeLogPlugin:bulkWrite] Skipped logging for an update pipeline or invalid update in model: ${self.modelName}`
+              );
+              continue;
+            }
+
+            for (const originalDoc of await findMany(filter, true)) {
+              logUpdate(originalDoc, { ...originalDoc, ...self.extractUpdateFields(update, originalDoc) }, filter);
+            }
+          } else if (isRecord(op.deleteOne)) {
+            const originalDoc = await findOne(op.deleteOne.filter, false);
+
+            if (originalDoc) {
+              logDelete(originalDoc);
+            }
+          } else if (isRecord(op.deleteMany)) {
+            for (const originalDoc of await findMany(op.deleteMany.filter, false)) {
+              logDelete(originalDoc);
+            }
+          }
+        }
+
+        await self.batchLogHistory(
+          entries,
+          async (batch: BatchLogEntryParams[]) => {
+            await self.saveLogHistoryBatch(batch);
+          },
+          'bulkWrite'
+        );
+      } catch (err) {
+        self.logger.error(
+          err as Error,
+          `[pluginLogHistory: preBulkWriteHook] Failed to write log history. Model: ${self.modelName}.`
+        );
+      } finally {
+        return;
+      }
+    };
+  }
 }
+
+type ModelId = string | number | Types.ObjectId;
 
 /**
  * The main plugin function that can be used with Mongoose schemas.
@@ -1177,4 +1446,8 @@ export function changeLoggingPlugin(schema: mongoose.Schema, options: PluginOpti
   schema.pre('findOneAndDelete', preDeleteHook);
   schema.pre('deleteOne', preDeleteHook);
   schema.pre('deleteMany', preDeleteHook);
+
+  if (pluginInstance.trackBulkWrite) {
+    schema.pre('bulkWrite', pluginInstance.createPreBulkWriteHook());
+  }
 }

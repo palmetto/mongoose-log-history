@@ -181,6 +181,14 @@ export interface PluginOptions {
    * Custom log history saver implementation.  If not provided, uses the default saver that writes to MongoDB.
    */
   logHistorySaver?: LogHistorySaver;
+
+  /**
+   * Whether to log changes made through `Model.bulkWrite()` (and APIs built on it).
+   * Each operation in the bulk write is logged as its own create, update, or delete entry.
+   * Opt-in because it adds a read per update/delete operation before the write runs.
+   * Defaults to false.
+   */
+  trackBulkWrite?: boolean;
 }
 
 /**
